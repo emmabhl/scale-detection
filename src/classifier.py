@@ -2,9 +2,9 @@
 Template-based Scale Bar Classifier
 
 This module implements `ScaleBarClassifier`, a template-matching classifier
-based on ORB descriptors and BFMatcher. It loads precomputed ORB template
-descriptors (from `.precomputed_ORB_descriptors`) and attempts to match
-an input image to known scale-bar types.
+based on ORB, AKAZE and SIFT descriptors and BFMatcher. It loads precomputed
+template descriptors (from `.precomputed_feature_descriptors`) and attempts to
+match an input image to known scale-bar types.
 
 Typical usage (imported from code):
     from classifier import ScaleBarClassifier
@@ -32,14 +32,22 @@ class ScaleBarClassifier:
     Encapsulates the scale-bar template matching pipeline from the provided script.
 
     Args
-        - score_threshold (float): Minimum score threshold to report a match (default 0.15).
-        - nfeatures (int): Number of ORB features to create (used when computing descriptors for a
-            target image) (default 1000).
+        - score_threshold (float): Minimum score threshold to report a match (default 0.02; the
+            command line passes 0.1).
+        - nfeatures (int): Number of ORB and SIFT keypoints computed on the target image
+            (default 5000).
         - ratio_thresh (float): Lowe's ratio test threshold (default 0.75).
         - min_match_count (int): Minimum number of good matches required to attempt homography
-            (default 10).
-        - atypical_data_path (Optional[str]): If precomputed_dir does not exist, this directory
-            is used to compute and save templates.
+            (default 6).
+        - min_distinct_inliers (int): Minimum number of distinct image points among the RANSAC
+            inliers for a match to count (default 8). See `_is_plausible_match`.
+        - scale_range (Tuple[float, float]): Accepted size of the matched region relative to the
+            template, as the square root of the area ratio (default 0.1 to 10).
+        - max_distortion (float): Largest accepted ratio between the matched region's proportions
+            and the template's (aspect ratio, and the ratio of opposite sides) (default 2).
+        - atypical_data_path (Optional[str]): Template images used to compute and save the
+            descriptors when precomputed_dir does not exist: a local folder or a Hugging Face
+            dataset id. Defaults to the 'emmabhl/atypical-scalebar' dataset.
     """
 
     def __init__(
@@ -48,6 +56,9 @@ class ScaleBarClassifier:
         nfeatures: int = 5000,
         ratio_thresh: float = 0.75,
         min_match_count: int = 6,
+        min_distinct_inliers: int = 8,
+        scale_range: Tuple[float, float] = (0.1, 10.0),
+        max_distortion: float = 2.0,
         atypical_data_path: Optional[str] = None,
     ):
         self.precomputed_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".precomputed_feature_descriptors")
@@ -55,6 +66,9 @@ class ScaleBarClassifier:
         self.nfeatures = nfeatures
         self.ratio_thresh = ratio_thresh
         self.min_match_count = min_match_count
+        self.min_distinct_inliers = min_distinct_inliers
+        self.scale_range = scale_range
+        self.max_distortion = max_distortion
 
         # ORB + AKAZE + SIFT detectors
         self.orb = cv2.ORB_create(nfeatures=self.nfeatures) # pyright: ignore[reportAttributeAccessIssue]
@@ -71,11 +85,8 @@ class ScaleBarClassifier:
             self.load_templates()
         else:
             if atypical_data_path is None:
-                # FIXME: Load from emmabhl/atypical-scalebar dataset if no local path provided
-                
-                raise ValueError(
-                    "precomputed_dir does not exist and no atypical_data_path path provided."
-                )
+                atypical_data_path = "emmabhl/atypical-scalebar"
+                log.info("Downloading atypical scale bar templates from Hugging Face...")
 
             precompute_features_descriptors(
                 atypical_data_path, self.precomputed_dir, nfeatures=self.nfeatures
@@ -136,7 +147,7 @@ class ScaleBarClassifier:
         des1: np.ndarray, 
         kp2: List[cv2.KeyPoint], 
         des2: np.ndarray
-    ) -> Tuple[Optional[np.ndarray], int, Optional[List[cv2.DMatch]]]:
+    ) -> Tuple[Optional[np.ndarray], int, Optional[np.ndarray]]:
         """Match descriptors using specified method and compute homography.
         
         Args:
@@ -149,7 +160,7 @@ class ScaleBarClassifier:
         Returns:
             M (Optional[np.ndarray]): Homography matrix if found, else None.
             inlier_count (int): Number of inliers from homography.
-            good_matches (Optional[List[cv2.DMatch]]): List of good matches, or None.
+            inlier_points (Optional[np.ndarray]): Image coordinates of the inliers (N, 2), or None.
         """
         if des1 is None or des2 is None:
             return None, 0, None
@@ -182,7 +193,51 @@ class ScaleBarClassifier:
         if M is None or mask is None:
             return None, len(good_matches), None
 
-        return M, int(np.sum(mask)), good_matches
+        inliers = mask.ravel().astype(bool)
+        return M, int(inliers.sum()), dst_pts.reshape(-1, 2)[inliers]
+
+    def _is_plausible_match(
+        self, corners: np.ndarray, width: int, height: int, inlier_points: np.ndarray
+    ) -> bool:
+        """Check that a homography match can be the template object itself.
+
+        A homography fits any 4 point pairs exactly, and the repeated graduation ticks of a ruler
+        let many template keypoints match the same few image points. Such chance fits collapse the
+        template onto a speck or twist it. A real instance of a template is a flat object seen
+        roughly from the front, so it is matched at many distinct image points and its outline maps
+        to a convex quadrilateral with the template's proportions.
+
+        Args:
+            corners (np.ndarray): The template's corners mapped into the image (4, 1, 2).
+            width (int): Template width in pixels.
+            height (int): Template height in pixels.
+            inlier_points (np.ndarray): Image coordinates of the RANSAC inliers (N, 2).
+
+        Returns:
+            plausible (bool): True if the match passes every check.
+        """
+        distinct = {(int(round(float(x))), int(round(float(y)))) for x, y in inlier_points}
+        if len(distinct) < self.min_distinct_inliers:
+            return False
+
+        q = corners.reshape(4, 2).astype(float)
+        edges = [q[(i + 1) % 4] - q[i] for i in range(4)]
+        turns = [edges[i][0] * edges[(i + 1) % 4][1] - edges[i][1] * edges[(i + 1) % 4][0] for i in range(4)]
+        if not (all(z > 0 for z in turns) or all(z < 0 for z in turns)):
+            return False  # not convex (twisted or folded)
+
+        area = 0.5 * abs(sum(q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1] for i in range(4)))
+        scale = float(np.sqrt(area / (width * height)))
+        if not self.scale_range[0] <= scale <= self.scale_range[1]:
+            return False
+
+        top, right, bottom, left = (float(np.linalg.norm(e)) for e in edges)
+        ratios = (
+            ((top + bottom) / max(left + right, 1e-6)) / (width / height),  # aspect vs the template's
+            top / max(bottom, 1e-6),
+            left / max(right, 1e-6),
+        )
+        return all(1 / self.max_distortion <= r <= self.max_distortion for r in ratios)
 
 
     def classify_scale_bar(
@@ -231,16 +286,17 @@ class ScaleBarClassifier:
                     kp1 = self.reconstruct_keypoints(template_info[kp_key])
                     des1 = template_info[des_key]
 
-                    M, inliers, gm = self._match_with_method(method, kp1, des1, kp2, des2)
+                    M, inliers, inlier_points = self._match_with_method(method, kp1, des1, kp2, des2)
 
                     if M is not None:
+                        h, w = template_info["image_shape"]
+                        pts = np.float32([[0,0], [w,0], [w,h], [0,h]]).reshape(-1,1,2)
+                        dst = cv2.perspectiveTransform(pts, M)
+                        if not self._is_plausible_match(dst, w, h, inlier_points):
+                            continue
                         score = inliers / len(kp1) if len(kp1) else 0
                         if score > best_score:
                             best_score = score
-                            best_template_fname = template_info["filename"]
-                            h, w = template_info["image_shape"]
-                            pts = np.float32([[0,0], [w,0], [w,h], [0,h]]).reshape(-1,1,2)
-                            dst = cv2.perspectiveTransform(pts, M)
                             best_bbox = dst
                             best_template_fname = template_info["filename"]
 
