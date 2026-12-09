@@ -27,6 +27,15 @@ from scipy import signal
 
 from postprocess_scalebar import ScalebarDetection
 
+# The ruler routine thins lines with cv2.ximgproc, which only opencv-contrib-python provides. Without
+# it every ruler photo fails (the error is caught) and falls through to the YOLO route, so say so once.
+if not hasattr(cv2, "ximgproc"):
+    logger.warning(
+        "cv2.ximgproc is missing, so ruler photos cannot be measured. Reinstall opencv-contrib-python "
+        "(pip install --force-reinstall --no-deps opencv-contrib-python==4.10.0.84) after anything that "
+        "installs opencv-python, such as ultralytics."
+    )
+
 
 # ------------------------------ GRADUATED BAR WITH UNIT IN THE MIDDLE -----------------------------
 
