@@ -38,7 +38,7 @@ from atypical_scalebars import (
 from classifier import ScaleBarClassifier
 from ocr import OCRProcessor, LabelDetection
 from postprocess_scalebar import ScalebarDetection, ScalebarProcessor
-from utils import ensure_model_available, handler
+from utils import ensure_model_available, handler, yolo_imgsz
 import signal
 
 
@@ -225,9 +225,10 @@ class ScaleDetectionPipeline:
             )
 
         def calculate_bar_diagonal(bbox: np.ndarray) -> float:
-            """Calculate diagonal length of bounding box."""
-            x, y, w, h = bbox
-            return math.sqrt(w**2 + h**2)
+            """Calculate diagonal length of a bounding box in xyxy format."""
+            width = bbox[2] - bbox[0]
+            height = bbox[3] - bbox[1]
+            return math.sqrt(width**2 + height**2)
 
         # Separate bar and label detections
         bar_boxes = boxes[classes == 0]
@@ -403,12 +404,6 @@ def main():
         help="Maximum distance ratio for text-bar matching",
     )
     parser.add_argument(
-        "--classification_threshold",
-        type=float,
-        default=0.42,
-        help="Threshold for scale bar image classification",
-    )
-    parser.add_argument(
         "--yolo_conf",
         type=float,
         default=0.01,
@@ -485,7 +480,7 @@ def main():
         signal.signal(signal.SIGALRM, handler)
         signal.alarm(15)  # 15 seconds timeout
         try:
-            image = cv2.imread(img_path, cv2.IMREAD_COLOR_RGB)
+            image = cv2.imread(img_path, cv2.IMREAD_COLOR)
             signal.alarm(0)  # Disable the alarm
             if image is None:
                 log.warning(f"Could not read image {img_path}, skipping.")
@@ -493,6 +488,9 @@ def main():
         except TimeoutError:
             log.warning(f"Loading image {img_path} timed out, skipping.")
             continue
+        # The pipeline works on RGB. (cv2.IMREAD_COLOR_RGB would do this in one step, but it does not
+        # exist in OpenCV 4.10 and earlier.)
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
         image_name = os.path.splitext(os.path.basename(img_path))[0]
         # per-image base for plots and outputs
@@ -529,9 +527,12 @@ def main():
         if not matches or results.scale_bar_found is False:
             log.info("No atypical scale bar detected, proceeding with normal detection")
             try:
+                # The image is RGB; Ultralytics expects BGR arrays. The input size follows
+                # the image so that small scale bars in large images stay detectable.
                 yolo_results = model.predict(
-                    cv2.cvtColor(image, cv2.COLOR_BGR2RGB),
+                    cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
                     conf=args.yolo_conf,
+                    imgsz=yolo_imgsz(image.shape[1], image.shape[0]),
                     verbose=False,
                 )
             except Exception as e:

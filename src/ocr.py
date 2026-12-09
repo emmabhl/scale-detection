@@ -48,7 +48,11 @@ MODEL = PaddleOCR(
     use_doc_orientation_classify=False,
     use_doc_unwarping=False,
     use_textline_orientation=False,
-    enable_mkldnn=True,
+    # oneDNN off: with paddlepaddle >= 3.3, PP-OCRv5 fails on every label when it is on
+    # ("ConvertPirAttribute2RuntimeAttribute not support"). The failure is caught below, so the
+    # pipeline would silently report no scale bar for every image. With paddlepaddle 3.2 the
+    # results are identical either way.
+    enable_mkldnn=False,
 )
 
 
@@ -239,7 +243,12 @@ class OCRProcessor:
         ):
             return LabelDetection(text=text or _fallback_text, confidence=0.0, bbox=bbox)
 
-        passing_scores = [s for s in output["rec_scores"] if s >= self.conf_thr]
+        # Confidence of the tokens actually used: the dropped "0"/"O" marks do not count
+        passing_scores = [
+            score
+            for t, score in zip(output["rec_texts"], output["rec_scores"])
+            if score >= self.conf_thr and t not in {"0", "O"}
+        ]
         return LabelDetection(
             text=text,
             confidence=float(np.min(passing_scores)) if passing_scores else 0.0,

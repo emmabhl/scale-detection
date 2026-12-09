@@ -1,12 +1,13 @@
 """
-Precompute ORB descriptors for template images
+Precompute keypoint descriptors for template images
 
-This utility computes ORB keypoints and descriptors for template images
-organized by type (e.g. `root/type/*.jpg`) and saves per-type `.pkl` files
+This utility computes ORB, AKAZE and SIFT keypoints and descriptors for template
+images organized by type (e.g. `root/type/*.jpg`) and saves per-type `.pkl` files
 containing serializable keypoint dictionaries and descriptors.
 
-Example (complete call):
-    python src/precompute_ORB_descriptors.py --template_root emmabhl/atypical-scalebar --output_root .precomputed_ORB_descriptors --nfeatures 1000
+Example (complete call; these are the defaults, which write where `classifier.py` reads):
+    python src/precompute_feature_descriptors.py --template_root emmabhl/atypical-scalebar \
+        --output_root src/.precomputed_feature_descriptors --nfeatures 5000
 
 The produced `.pkl` files are consumed by `classifier.py` for template matching.
 """
@@ -134,9 +135,15 @@ def save_templates(output_path: str, templates: List[Dict[str, Any]]) -> None:
         pickle.dump(templates, f)
 
 
+# Where `classifier.py` looks for the descriptors
+DEFAULT_OUTPUT_ROOT = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".precomputed_feature_descriptors"
+)
+
+
 def main(
     template_root: str = "emmabhl/atypical-scalebar",
-    output_root: str = ".precomputed_ORB_descriptors",
+    output_root: str = DEFAULT_OUTPUT_ROOT,
     nfeatures: int = 5000,
 ) -> None:
     """Compute ORB descriptors for all templates and save per-type pickles.
@@ -185,9 +192,9 @@ if __name__ == "__main__":
         "--template_root", type=str, default="emmabhl/atypical-scalebar"
     )
     parser.add_argument(
-        "--output_root", type=str, default=".precomputed_ORB_descriptors"
+        "--output_root", type=str, default=DEFAULT_OUTPUT_ROOT
     )
-    parser.add_argument("--nfeatures", type=int, default=1000)
+    parser.add_argument("--nfeatures", type=int, default=5000)
     args = parser.parse_args()
 
     main(args.template_root, args.output_root, args.nfeatures)
