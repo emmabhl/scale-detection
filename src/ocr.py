@@ -15,6 +15,7 @@ No CLI entry point; used by `scaledetection.py`.
 
 import json
 import logging as log
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,9 +43,35 @@ _OCR_MAX_HEIGHT = 176
 # _OCR_MAX_HEIGHT so the cap never shrinks it back.
 _OCR_TARGET_HEIGHT = 176
 
+# The models PaddleOCR picks for ocr_version="PP-OCRv5", lang="en".
+_DET_MODEL = "PP-OCRv5_server_det"
+_REC_MODEL = "en_PP-OCRv5_mobile_rec"
+
+
+def _model_choice() -> Dict[str, str]:
+    """Which OCR models to load: the local copies when they are on disk, otherwise by version and language.
+
+    PaddleX 3.2 looks every model up through its online model hosts, even when a copy is already on disk, so
+    without network access PaddleOCR fails to start. Passing the local directories skips that lookup. The copies
+    live where PaddleX downloads them: ``$PADDLE_PDX_CACHE_HOME/official_models`` (default ``~/.paddlex``).
+
+    Returns:
+        Dict[str, str]: Keyword arguments for ``PaddleOCR``.
+    """
+    cache = Path(os.environ.get("PADDLE_PDX_CACHE_HOME", Path.home() / ".paddlex")) / "official_models"
+    det, rec = cache / _DET_MODEL, cache / _REC_MODEL
+    if (det / "inference.yml").is_file() and (rec / "inference.yml").is_file():
+        return dict(
+            text_detection_model_name=_DET_MODEL,
+            text_detection_model_dir=str(det),
+            text_recognition_model_name=_REC_MODEL,
+            text_recognition_model_dir=str(rec),
+        )
+    return dict(ocr_version="PP-OCRv5", lang="en")
+
+
 MODEL = PaddleOCR(
-    ocr_version="PP-OCRv5",
-    lang="en",
+    **_model_choice(),
     use_doc_orientation_classify=False,
     use_doc_unwarping=False,
     use_textline_orientation=False,
